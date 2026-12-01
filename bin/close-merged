@@ -1,0 +1,418 @@
+#!/usr/bin/env bash
+# close-merged — review→done 自動締めスクリプト (構築順①手動1回成功)
+#
+# SPEC: skills/close-merged/SPEC.md §12 Decisions
+#
+# Usage:
+#   close-merged --help
+#   close-merged <id>            # 単一タスク (例: 0019 / alice-0019)
+#   close-merged --all           # status: review の全タスクを直列処理
+#   close-merged --dry-run <id>  # 書き換えせず unified diff を stdout
+#   close-merged --dry-run --all
+#
+# 動作: PR が MERGED なら task frontmatter を status: done に書き換え、
+#       _epic.md の ## タイムライン に `| <mergedAt の日付> | #<id> | マージ完了 |` を追記。
+#       自動 commit はしない (SPEC §12 #3)。
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+require_tasks_root
+
+# ---------- helpers ----------
+
+print_help() {
+  cat <<'EOF'
+close-merged — review→done 自動締めスクリプト
+
+USAGE:
+  close-merged --help
+  close-merged <id>            単一タスクID (例: 0019 / alice-0019) を処理
+  close-merged --all           status: review の全タスクを直列処理
+  close-merged --dry-run <id>  書き換えず想定 diff を stdout に出す
+  close-merged --dry-run --all
+
+挙動 (SPEC §8):
+  state=MERGED  -> task を status: done に書き換え + epic タイムライン追記
+  state=CLOSED  -> [hold] を stdout (人間判断に委ねる)
+  state=OPEN    -> 静かに skip (まだマージ前)
+  PR URL なし   -> [skip] を stdout
+  gh 失敗       -> stderr 警告 1 行
+  epic 不在     -> task 側も更新せず stderr 警告
+
+自動 commit はしない。書き換えは作業ツリーに残す。
+EOF
+}
+
+log_stderr() { echo "$*" >&2; }
+
+# task ファイルの絶対パスから id を取り出す
+file_to_id() {
+  task_id_from_filename "$1"
+}
+
+# frontmatter から指定キーの値を取り出す ("..." も裸も両対応)
+get_frontmatter_value() {
+  local file="$1"
+  local key="$2"
+  awk -v key="$key" '
+    /^---$/ { if (in_fm) exit; in_fm=1; next }
+    in_fm {
+      if (match($0, "^" key ":[[:space:]]*")) {
+        v = substr($0, RLENGTH+1)
+        # strip surrounding quotes
+        sub(/^"/, "", v); sub(/"$/, "", v)
+        print v
+        exit
+      }
+    }
+  ' "$file"
+}
+
+# task 本文から PR URL を抽出 (最後の出現)
+extract_pr_url() {
+  local file="$1"
+  grep -oE 'https://github\.com/[^/[:space:]]+/[^/[:space:]]+/pull/[0-9]+' "$file" | tail -n 1
+}
+
+# PR URL から番号
+pr_number_from_url() {
+  echo "$1" | grep -oE '[0-9]+$'
+}
+
+# mergedAt (ISO8601 Z) -> YYYY-MM-DD
+iso_to_date() {
+  local iso="$1"
+  # mac BSD date
+  date -j -f '%Y-%m-%dT%H:%M:%SZ' "$iso" '+%Y-%m-%d' 2>/dev/null
+}
+
+# task frontmatter を新ファイルに書き出す (in-place ではなく $2 に出力)
+rewrite_task_frontmatter() {
+  local src="$1"
+  local dst="$2"
+  local merged_date="$3"
+  awk -v d="$merged_date" '
+    BEGIN { in_fm=0; fm_seen=0 }
+    /^---$/ {
+      if (!fm_seen) { in_fm=1; fm_seen=1; print; next }
+      else if (in_fm) { in_fm=0; print; next }
+    }
+    in_fm {
+      if ($0 ~ /^status:[[:space:]]/) { print "status: done"; next }
+      if ($0 ~ /^updated:[[:space:]]/) { print "updated: \"" d "\""; next }
+      print; next
+    }
+    { print }
+  ' "$src" > "$dst"
+}
+
+# _epic.md の ## タイムライン テーブル末尾に行を追加 (idempotent)
+append_epic_timeline() {
+  local src="$1"
+  local dst="$2"
+  local id="$3"
+  local merged_date="$4"
+  local new_row="| ${merged_date} | #${id} | マージ完了 |"
+
+  # 既存に同 id + マージ完了 があれば何もしない
+  if grep -qE "^\|[[:space:]]*[0-9-]+[[:space:]]*\|[[:space:]]*#${id}[[:space:]]*\|[[:space:]]*マージ完了[[:space:]]*\|" "$src"; then
+    cp "$src" "$dst"
+    return 1  # idempotent skip
+  fi
+
+  awk -v row="$new_row" '
+    BEGIN { in_tl=0; sep_seen=0; last_row_line=0; line=0 }
+    {
+      line++
+      lines[line] = $0
+      if ($0 ~ /^## タイムライン[[:space:]]*$/) { in_tl=1; tl_start=line }
+      else if (in_tl && $0 ~ /^## /) { in_tl=0 }  # next section
+      if (in_tl && $0 ~ /^\|[[:space:]]*-+/) { sep_seen=1 }
+      if (in_tl && sep_seen && $0 ~ /^\|/) { last_row_line=line }
+    }
+    END {
+      if (!last_row_line) {
+        # タイムラインテーブルが見つからない場合は末尾追記
+        for (i=1; i<=line; i++) print lines[i]
+        if (line>0 && lines[line] != "") print ""
+        print row
+      } else {
+        for (i=1; i<=line; i++) {
+          print lines[i]
+          if (i == last_row_line) print row
+        }
+      }
+    }
+  ' "$src" > "$dst"
+  return 0
+}
+
+# Verifier: backup と new の差分が許容3パターンのみか
+verify_diff() {
+  local backup="$1"
+  local new="$2"
+  local kind="$3"  # task | epic
+
+  local diff_out
+  diff_out=$(diff -u "$backup" "$new" 2>/dev/null) || true
+  if [[ -z "$diff_out" ]]; then
+    return 0  # no change
+  fi
+
+  # awk で許容外を検出
+  echo "$diff_out" | awk -v kind="$kind" -v idre="$TASK_ID_ERE" '
+    /^(---|\+\+\+)/ { next }
+    /^@@/ { next }
+    /^[+-]/ {
+      line = substr($0, 2)
+      sign = substr($0, 1, 1)
+      # task 許容
+      if (kind == "task") {
+        if (line ~ /^status: (review|done)$/) next
+        if (line ~ /^updated: "[0-9-]+"$/) next
+      }
+      # epic 許容
+      if (kind == "epic") {
+        # id の形式は lib.sh の TASK_ID_ERE を -v で受け取る（接頭辞付き id の行を弾かないため）
+        if (sign == "+" && line ~ ("^\\|[[:space:]]*[0-9-]+[[:space:]]*\\|[[:space:]]*#" idre "[[:space:]]*\\|[[:space:]]*マージ完了[[:space:]]*\\|[[:space:]]*$")) next
+      }
+      bad = 1
+      print "unexpected: " $0 > "/dev/stderr"
+    }
+    END { exit (bad ? 1 : 0) }
+  '
+}
+
+# ---------- core: 1タスク処理 ----------
+# returns: stdout に [done]/[skip]/[hold]/[error] 1 行
+# DRY_RUN=1 のときは書き戻さず diff を stdout に追加出力
+process_one() {
+  local task_file="$1"
+  local id
+  id=$(file_to_id "$task_file")
+
+  # status: review チェック (--all 経由なら必ず通るが、単一指定の保険)
+  local current_status
+  current_status=$(get_frontmatter_value "$task_file" "status")
+  if [[ "$current_status" != "review" ]]; then
+    echo "[skip] #${id} not in review (status: ${current_status})"
+    return 0
+  fi
+
+  # PR URL 抽出
+  local pr_url
+  pr_url=$(extract_pr_url "$task_file")
+  if [[ -z "$pr_url" ]]; then
+    echo "[skip] #${id} no PR URL found"
+    return 0
+  fi
+
+  # gh で状態取得
+  local gh_json
+  if ! gh_json=$(gh pr view "$pr_url" --json state,mergedAt -q '{state,mergedAt}' 2>/dev/null); then
+    log_stderr "[warn] #${id} gh pr view failed for ${pr_url}"
+    return 0
+  fi
+
+  local state merged_at
+  state=$(echo "$gh_json" | grep -oE '"state":[[:space:]]*"[^"]+"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+  merged_at=$(echo "$gh_json" | grep -oE '"mergedAt":[[:space:]]*"[^"]+"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+
+  case "$state" in
+    OPEN)
+      # 静かに skip。--all のサマリ用に何も出さない方針もあるが、可視性のため [skip] にする
+      echo "[skip] #${id} PR still OPEN: ${pr_url}"
+      return 0
+      ;;
+    CLOSED)
+      echo "[hold] #${id} PR is CLOSED but not merged: ${pr_url}"
+      return 0
+      ;;
+    MERGED)
+      : # 続行
+      ;;
+    *)
+      log_stderr "[warn] #${id} unknown PR state '${state}' for ${pr_url}"
+      return 0
+      ;;
+  esac
+
+  # mergedAt -> 日付
+  local merged_date
+  merged_date=$(iso_to_date "$merged_at")
+  if [[ -z "$merged_date" ]]; then
+    log_stderr "[warn] #${id} cannot parse mergedAt '${merged_at}'"
+    return 0
+  fi
+
+  # epic 解決
+  local epic_value
+  epic_value=$(get_frontmatter_value "$task_file" "epic")
+  if [[ -z "$epic_value" ]]; then
+    log_stderr "[warn] #${id} no epic in frontmatter"
+    return 0
+  fi
+  local epic_file="${TASKS_ROOT}/${epic_value}/_epic.md"
+  if [[ ! -f "$epic_file" ]]; then
+    log_stderr "[warn] #${id} epic file not found: ${epic_file}"
+    return 0
+  fi
+
+  local pr_num
+  pr_num=$(pr_number_from_url "$pr_url")
+
+  # 一時ファイルで書き換え結果を作る
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  local task_new="${tmpdir}/task.new"
+  local epic_new="${tmpdir}/epic.new"
+  local task_bak="${tmpdir}/task.bak"
+  local epic_bak="${tmpdir}/epic.bak"
+
+  cp "$task_file" "$task_bak"
+  cp "$epic_file" "$epic_bak"
+
+  rewrite_task_frontmatter "$task_file" "$task_new" "$merged_date"
+  local tl_added=0
+  if append_epic_timeline "$epic_file" "$epic_new" "$id" "$merged_date"; then
+    tl_added=1
+  fi
+
+  # Verifier
+  if ! verify_diff "$task_bak" "$task_new" "task" 2>/dev/null; then
+    log_stderr "[error] #${id} task diff verifier rejected change. aborting."
+    rm -rf "$tmpdir"
+    echo "[error] #${id} verifier failed (task)"
+    return 1
+  fi
+  if ! verify_diff "$epic_bak" "$epic_new" "epic" 2>/dev/null; then
+    log_stderr "[error] #${id} epic diff verifier rejected change. aborting."
+    rm -rf "$tmpdir"
+    echo "[error] #${id} verifier failed (epic)"
+    return 1
+  fi
+
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    echo "[dry-run] #${id} would close (PR #${pr_num} merged @ ${merged_date})"
+    echo "--- task diff (${task_file}) ---"
+    diff -u "$task_bak" "$task_new" || true
+    echo "--- epic diff (${epic_file}) ---"
+    if [[ "$tl_added" == "1" ]]; then
+      diff -u "$epic_bak" "$epic_new" || true
+    else
+      echo "(idempotent: timeline already has #${id} マージ完了 row)"
+    fi
+    rm -rf "$tmpdir"
+    return 0
+  fi
+
+  # 実書き換え (atomic に近づける: 両方とも書き戻し成功で初めて確定)
+  if ! cp "$task_new" "$task_file"; then
+    log_stderr "[error] #${id} cannot write task file"
+    rm -rf "$tmpdir"
+    echo "[error] #${id} write failed (task)"
+    return 1
+  fi
+  if ! cp "$epic_new" "$epic_file"; then
+    log_stderr "[error] #${id} cannot write epic file. rolling back task."
+    cp "$task_bak" "$task_file"
+    rm -rf "$tmpdir"
+    echo "[error] #${id} write failed (epic, rolled back)"
+    return 1
+  fi
+
+  rm -rf "$tmpdir"
+  echo "[done] #${id} closed (PR #${pr_num} merged @ ${merged_date})"
+  return 0
+}
+
+# ---------- 引数解析 ----------
+
+DRY_RUN=0
+MODE=""   # "all" | "id"
+TARGET_ID=""
+
+if [[ $# -eq 0 ]]; then
+  log_stderr "error: no argument. use --help"
+  exit 2
+fi
+
+for arg in "$@"; do
+  case "$arg" in
+    --help|-h)
+      print_help
+      exit 0
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      ;;
+    --all)
+      MODE="all"
+      ;;
+    *)
+      if [[ "$arg" =~ ^${TASK_ID_ERE}$ ]]; then
+        MODE="id"
+        TARGET_ID="$arg"
+      else
+        log_stderr "error: unknown argument: $arg"
+        exit 2
+      fi
+      ;;
+  esac
+done
+
+if [[ -z "$MODE" ]]; then
+  log_stderr "error: specify <id> or --all. use --help"
+  exit 2
+fi
+
+export DRY_RUN
+
+# ---------- 実行 ----------
+
+done_n=0; skip_n=0; hold_n=0; error_n=0
+
+run_and_count() {
+  local file="$1"
+  local out
+  out=$(process_one "$file") || true
+  echo "$out"
+  case "$out" in
+    "[done]"*)  done_n=$((done_n+1)) ;;
+    "[skip]"*)  skip_n=$((skip_n+1)) ;;
+    "[hold]"*)  hold_n=$((hold_n+1)) ;;
+    "[error]"*) error_n=$((error_n+1)) ;;
+    "[dry-run]"*) done_n=$((done_n+1)) ;;
+  esac
+}
+
+if [[ "$MODE" == "id" ]]; then
+  # find で1件解決
+  # --all と同じく隠しディレクトリ（.worktrees 等）は辿らない。古いコピーを掴まず、巨大な worktree も走査しない
+  task_file=$(find "$TASKS_ROOT" -mindepth 1 -name '.*' -prune -o -path "*/tasks/${TARGET_ID}-*.md" -type f -print 2>/dev/null | head -n 1)
+  if [[ -z "$task_file" ]]; then
+    log_stderr "error: task file for id ${TARGET_ID} not found under ${TASKS_ROOT}"
+    exit 2
+  fi
+  run_and_count "$task_file"
+else
+  # --all: status: review を grep
+  # 直列で1件ずつ
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    # tasks/ 配下に限定
+    # TASKS_ROOT 自体に /tasks/ が含まれても絞り込みが効くよう相対パスで判定する
+    case "${f#"$TASKS_ROOT"/}" in
+      */tasks/*) ;;
+      *) continue ;;
+    esac
+    run_and_count "$f"
+  # 隠しディレクトリは除外 (.claude/worktrees 等に残ったタスクリポの古いコピーを拾わない)
+  done < <(grep -lR '^status: review' "$TASKS_ROOT" --include='*.md' --exclude-dir='.*' 2>/dev/null | sort)
+  echo "summary: done=${done_n} skip=${skip_n} hold=${hold_n} error=${error_n}"
+fi
+
+exit 0

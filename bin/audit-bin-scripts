@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# タスクリポの bin の棚卸し。「呼ばれる導線があるか」で分類する。
+#
+#   AUTO    skill / command / hook / launchd / settings から呼ばれる（または AUTO から呼ばれる）
+#   ACTIVE  紐づくタスクが done/archived 以外。現役なので触らない
+#   DEAD    どちらでもない。memory が名指ししているだけ / 誰も呼ばない
+#
+# DEAD は「存在していないのと同じ」なので、skill に昇華するか削除する。
+# 判断基準は memory `feedback_bin_script_exit_decision` を見ること。
+#
+# 使い方:
+#   bin/audit-bin-scripts            分類サマリと一覧
+#   bin/audit-bin-scripts DEAD       その分類だけをファイル名で出す
+#
+# bash 3.2 (macOS標準) で動くこと。連想配列・mapfile は使わない。
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+require_tasks_root
+BIN_DIR="$TASKS_ROOT/bin"
+FILTER="${1:-}"
+
+# 「呼ばれる導線」として認めるもの。タスク .md と memory は含めない。
+#   タスク .md … 使い捨てでも必ず言及されるので根拠にならない
+#   memory     … 人が思い出さないと呼ばれないので導線として不十分
+AUTO_PATHS="
+$TASKS_ROOT/launchd
+$TASKS_ROOT/.claude/skills
+$TASKS_ROOT/.claude/settings.json
+$TASKS_ROOT/.claude/settings.local.json
+${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills
+${CLAUDE_CONFIG_DIR:-$HOME/.claude}/commands
+${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks
+${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json
+"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/audit-bin.XXXXXX")
+cleanup() { [ -n "${tmp:-}" ] && [ -d "$tmp" ] && find "$tmp" -type f -delete && rmdir "$tmp"; }
+trap cleanup EXIT
+
+# 導線コーパス: 「参照元ファイル名 <TAB> 中身」。
+# スクリプト 1 本ごとに grep -r を回すと遅いので、一度だけ集める。
+# shellcheck disable=SC2086  # AUTO_PATHS は改行区切りのパス一覧。意図して単語分割する
+find -L $AUTO_PATHS -type f 2>/dev/null \
+  | while read -r f; do
+      printf '%s\t%s\n' "${f##*/}" "$(tr '\n' ' ' < "$f" 2>/dev/null)"
+    done > "$tmp/corpus"
+
+# bin 内の相互参照用コーパス（呼び出し元が AUTO なら呼ばれる側も AUTO）
+find -L "$BIN_DIR" -maxdepth 1 -type f 2>/dev/null \
+  | while read -r f; do
+      printf '%s\t%s\n' "${f##*/}" "$(tr '\n' ' ' < "$f" 2>/dev/null)"
+    done > "$tmp/bincorpus"
+
+# タスク status の索引: "ID<TAB>status"
+# shellcheck disable=SC2012  # 対象は命名規約で決まったタスクファイル名のみ
+ls "$TASKS_ROOT"/*/*/tasks/*.md 2>/dev/null \
+  | while read -r f; do
+      printf '%s\t%s\n' "$(task_id_from_filename "$f")" "$(sed -n 's/^status: *//p' "$f" | head -1)"
+    done > "$tmp/status"
+
+# shellcheck disable=SC2012  # bin のファイル名は空白を含まない
+ls "$BIN_DIR" | while read -r n; do
+  [ -d "$BIN_DIR/$n" ] && continue
+  echo "$n"
+done > "$tmp/names"
+
+# 1 パス目: 導線から直接呼ばれているもの
+: > "$tmp/auto"
+while read -r n; do
+  grep -qF "$n" "$tmp/corpus" && echo "$n" >> "$tmp/auto"
+done < "$tmp/names"
+
+# 2〜3 パス目: AUTO なスクリプトが呼んでいるものも AUTO（lib.sh のような裏方を拾う）
+for _ in 1 2; do
+  # shellcheck disable=SC2094  # 読みながら追記するのは意図どおり（新しく AUTO になった呼び出し元も同じ周で辿る）
+  while read -r caller; do
+    body=$(grep "^${caller}	" "$tmp/bincorpus" | cut -f2)
+    [ -z "$body" ] && continue
+    while read -r n; do
+      [ "$n" = "$caller" ] && continue
+      grep -qx "$n" "$tmp/auto" && continue
+      case "$body" in *"$n"*) echo "$n" >> "$tmp/auto" ;; esac
+    done < "$tmp/names"
+  done < "$tmp/auto"
+  sort -u "$tmp/auto" -o "$tmp/auto"
+done
+
+while read -r n; do
+  if grep -qx "$n" "$tmp/auto"; then
+    kind=AUTO
+    note=$(grep -F "$n" "$tmp/corpus" | cut -f1 | grep -vx "$n" | sort -u | tr '\n' ' ')
+    [ -z "$note" ] && note="AUTO のスクリプトから呼ばれる"
+  else
+    id=$(head -6 "$BIN_DIR/$n" | grep -oE "#${TASK_ID_ERE}" | head -1 | tr -d '#')
+    if [ -z "$id" ]; then
+      kind=DEAD; note="タスク番号なし・導線なし"
+    else
+      st=$(grep "^${id}	" "$tmp/status" | cut -f2 | head -1)
+      case "${st:-NOTASK}" in
+        done|archived) kind=DEAD;   note="#${id} ${st}（導線なし）" ;;
+        NOTASK)        kind=DEAD;   note="#${id} タスク .md が無い" ;;
+        *)             kind=ACTIVE; note="#${id} ${st}" ;;
+      esac
+    fi
+  fi
+  printf '%s\t%s\t%s\n' "$kind" "$n" "$note"
+done < "$tmp/names" > "$tmp/out"
+
+if [ -n "$FILTER" ]; then
+  awk -F'\t' -v k="$FILTER" '$1==k{print $2}' "$tmp/out"
+  exit 0
+fi
+
+sort "$tmp/out" | awk -F'\t' '{printf "%-7s %-42s %s\n", $1, $2, $3}'
+echo
+echo "--- 集計 ---"
+cut -f1 "$tmp/out" | sort | uniq -c | sort -rn

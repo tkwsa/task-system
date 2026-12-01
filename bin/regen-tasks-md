@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# regen-tasks-md
+#   TASKS_ROOT 配下の全 _epic.md とそのタスクを走査し、以下2ファイルを生成する。
+#     - TASKS_ROOT/TASKS.md       : active のみ (todo/doing/review/blocked)。空セクション省略
+#     - TASKS_ROOT/TASKS.done.md  : done + archived
+#   どちらも派生物。手で編集しないこと (次回生成で上書きされる)。
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+require_tasks_root
+
+OUT_ACTIVE="$TASKS_ROOT/TASKS.md"
+OUT_DONE="$TASKS_ROOT/TASKS.done.md"
+
+BODY_ACTIVE="$(mktemp)"
+BODY_DONE="$(mktemp)"
+
+emit_epic() {
+  local epic_file="$1"
+  local epic_dir name tasks_dir rel
+  epic_dir="$(dirname "$epic_file")"
+  name="$(fm_get "$epic_file" epic)"
+  [ -n "$name" ] || name="$(basename "$epic_dir")"
+  tasks_dir="$epic_dir/tasks"
+  rel="${epic_file#"$TASKS_ROOT"/}"
+
+  [ -d "$tasks_dir" ] || return 0
+
+  local sort_in
+  sort_in="$(mktemp)"
+  local f
+  for f in "$tasks_dir"/*.md; do
+    [ -e "$f" ] || continue
+    local st id ti pri kd rank prank
+    st="$(fm_get "$f" status)"
+    [ -n "$st" ] || st="todo"
+    id="$(fm_get "$f" id)"
+    ti="$(fm_get "$f" title)"
+    pri="$(fm_get "$f" priority)"
+    [ -n "$pri" ] || pri="-"
+    kd="$(fm_get "$f" kind)"
+    [ -n "$kd" ] || kd="-"
+    rank="$(status_rank "$st")"
+    prank="$(priority_rank "$pri")"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rank" "$prank" "$st" "$pri" "$kd" "$id" "$ti" >> "$sort_in"
+  done
+
+  # active 行
+  local active_rows done_rows
+  active_rows="$(mktemp)"
+  done_rows="$(mktemp)"
+  if [ -s "$sort_in" ]; then
+    sort -t"$(printf '\t')" -k1,1n -k2,2n -k6,6 "$sort_in" | while IFS="$(printf '\t')" read -r rank prank st pri kd id ti; do
+      case "$st" in
+        done|archived) echo "| $st | $id | $ti |" >> "$done_rows" ;;
+        *)             echo "| $st | $pri | $id | $kd | $ti |" >> "$active_rows" ;;
+      esac
+    done
+  fi
+
+  if [ -s "$active_rows" ]; then
+    {
+      echo ""
+      echo "## $name"
+      echo ""
+      echo "Epic: [$rel]($rel)"
+      echo ""
+      echo "| Status | Pri | ID | 分類 | タスク |"
+      echo "|---|---|---|---|---|"
+      cat "$active_rows"
+    } >> "$BODY_ACTIVE"
+  fi
+
+  if [ -s "$done_rows" ]; then
+    {
+      echo ""
+      echo "## $name"
+      echo ""
+      echo "| Status | ID | タスク |"
+      echo "|---|---|---|"
+      cat "$done_rows"
+    } >> "$BODY_DONE"
+  fi
+
+  rm -f "$sort_in" "$active_rows" "$done_rows"
+}
+
+# epic を active → それ以外 の順で並べる
+EPIC_LIST="$(mktemp)"
+find_epics | while IFS= read -r ef; do
+  est="$(fm_get "$ef" status)"
+  [ -n "$est" ] || est="active"
+  case "$est" in
+    active) erank=0 ;;
+    paused) erank=1 ;;
+    done)   erank=8 ;;
+    *)      erank=5 ;;
+  esac
+  printf '%s\t%s\n' "$erank" "$ef" >> "$EPIC_LIST"
+done
+
+while IFS="$(printf '\t')" read -r erank ef; do
+  emit_epic "$ef"
+done < <(sort -t"$(printf '\t')" -k1,1n "$EPIC_LIST")
+rm -f "$EPIC_LIST"
+
+TMP_A="$(mktemp)"
+{
+  echo "# TASKS"
+  echo ""
+  echo "_自動生成: $(today)。派生物。手で編集しないこと。done/archived は TASKS.done.md を参照。_"
+  cat "$BODY_ACTIVE"
+} > "$TMP_A"
+mv "$TMP_A" "$OUT_ACTIVE"
+
+TMP_D="$(mktemp)"
+{
+  echo "# TASKS (done / archived)"
+  echo ""
+  echo "_自動生成: $(today)。派生物。手で編集しないこと。_"
+  cat "$BODY_DONE"
+} > "$TMP_D"
+mv "$TMP_D" "$OUT_DONE"
+
+rm -f "$BODY_ACTIVE" "$BODY_DONE"
+echo "regen-tasks-md: wrote $OUT_ACTIVE and $OUT_DONE"

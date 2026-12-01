@@ -1,0 +1,39 @@
+#!/bin/bash
+# 朝の daily ノート作成（daily skill 朝モードと同じテンプレ）。launchd から 8:00 に実行される
+# ついでに 14日経過した done を archived に落とす。
+# この導線が無いと archive-done は誰からも呼ばれず、AGENTS.md の「archived(14日経過)」が死ぬ。
+set -eu
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+require_tasks_root
+
+"$SCRIPT_DIR/archive-done" --apply || echo "$(date '+%F %T') warn: archive-done failed"
+
+dir="$TASKS_ROOT/daily"
+file="$dir/$(today).md"
+
+mkdir -p "$dir"
+
+if [ -e "$file" ]; then
+  echo "$(date '+%F %T') skip: $file already exists"
+  exit 0
+fi
+
+cat > "$file" <<EOF
+# $(today)
+
+## やること
+
+-
+
+## やったこと
+
+-
+
+## メモ
+
+-
+EOF
+
+echo "$(date '+%F %T') created: $file"

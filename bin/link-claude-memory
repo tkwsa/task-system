@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# link-claude-memory
+#   Claude Code が探索する ~/.claude/projects/<cwd をエンコードした名前>/memory を
+#   このリポの .claude/memory へ向ける symlink を作る。
+#   memory の探索パスは起動ディレクトリ固定なので、clone 直後や symlink が
+#   壊れたとき（Claude Code が空ディレクトリを作り直す）に実行する。冪等。
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET="$REPO_ROOT/.claude/memory"
+# Claude Code のエンコード規則: 絶対パスの英数字以外（"/" だけでなく "_" や "." も）を "-" に置換。
+# "/" だけを置換すると、ユーザー名に "_" がある環境（/Users/foo_bar など）で
+# Claude Code が読まないディレクトリに symlink を張ってしまう。
+ENCODED="$(printf '%s' "$REPO_ROOT" | sed 's/[^A-Za-z0-9]/-/g')"
+LINK="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$ENCODED/memory"
+
+[ -d "$TARGET" ] || { echo "ERROR: $TARGET が無い" >&2; exit 1; }
+
+if [ -L "$LINK" ]; then
+  if [ "$(cd "$LINK" && pwd -P)" = "$(cd "$TARGET" && pwd -P)" ]; then
+    echo "ok: 既に $TARGET を指している"; exit 0
+  fi
+  echo "ERROR: $LINK は別の場所を指している: $(readlink "$LINK")" >&2; exit 1
+fi
+
+if [ -e "$LINK" ]; then
+  # Claude Code が作り直した実ディレクトリ。中身があれば手で合流させる
+  if [ -n "$(ls -A "$LINK")" ]; then
+    echo "ERROR: $LINK は実ディレクトリで中身がある。手で $TARGET へ合流してから再実行" >&2
+    ls -A "$LINK" >&2; exit 1
+  fi
+  rmdir "$LINK"
+fi
+
+mkdir -p "$(dirname "$LINK")"
+ln -s "$TARGET" "$LINK"
+echo "linked: $LINK -> $TARGET"

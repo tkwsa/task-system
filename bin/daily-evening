@@ -1,0 +1,25 @@
+#!/bin/bash
+# 夜の daily 実績記載。claude -p で daily skill 夜モードをヘッドレス実行する。launchd から 17:00 に実行される
+set -u
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+require_tasks_root
+
+export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+cd "$TASKS_ROOT" || exit 1
+
+echo "=== $(date '+%F %T') daily-evening start ==="
+
+claude -p "/daily 夜" \
+  --allowedTools "Read,Glob,Grep,Skill,ToolSearch,Edit,Write,Bash(date:*),Bash(gh:*),Bash(ntn:*),Bash(python3:*),Bash(jq:*),mcp__claude_ai_Slack__slack_search_public_and_private,mcp__claude_ai_Slack__slack_send_message" \
+  --max-turns 50
+
+status=$?
+
+# 2026-09-17 実測: Notion ページング中に max-turns で終了しても exit=0 だった
+check_slack_posted "$TASKS_ROOT/daily/$(today).md" || status=1
+
+echo "=== $(date '+%F %T') daily-evening exit=$status ==="
+exit "$status"

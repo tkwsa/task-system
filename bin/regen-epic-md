@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# regen-epic-md [EPIC_DIR | _epic.md のパス]
+#   指定 epic の tasks/*.md を集計し、_epic.md の
+#   <!-- TASKS:BEGIN --> 〜 <!-- TASKS:END --> 間を自動生成テーブルで差し替える。
+#   引数省略時は TASKS_ROOT 配下の全 _epic.md を再生成する。
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+require_tasks_root
+
+regen_one() {
+  local epic_file="$1"
+  local epic_dir tasks_dir
+  epic_dir="$(dirname "$epic_file")"
+  tasks_dir="$epic_dir/tasks"
+
+  # マーカーが無い _epic.md はスキップ (テンプレ未適用)
+  if ! grep -q "TASKS:BEGIN" "$epic_file" 2>/dev/null; then
+    return 0
+  fi
+
+  local tmp
+  tmp="$(mktemp)"
+
+  if [ -d "$tasks_dir" ]; then
+    # 行を "rank\tstatus\tid\ttitle\tfile" でソート用に組み立て
+    local sort_in
+    sort_in="$(mktemp)"
+    local f
+    for f in "$tasks_dir"/*.md; do
+      [ -e "$f" ] || continue
+      local st id ti rank
+      st="$(fm_get "$f" status)"
+      [ -n "$st" ] || st="todo"
+      id="$(fm_get "$f" id)"
+      ti="$(fm_get "$f" title)"
+      rank="$(status_rank "$st")"
+      printf '%s\t%s\t%s\t%s\t%s\n' "$rank" "$st" "$id" "$ti" "$(basename "$f")" >> "$sort_in"
+    done
+
+    {
+      echo "| Status | ID | タスク | ファイル |"
+      echo "|---|---|---|---|"
+      if [ -s "$sort_in" ]; then
+        # rank昇順 → id昇順。archived(rank9) は一覧から除外。
+        sort -t"$(printf '\t')" -k1,1n -k3,3 "$sort_in" | while IFS="$(printf '\t')" read -r rank st id ti file; do
+          [ "$st" = "archived" ] && continue
+          echo "| $st | $id | $ti | tasks/$file |"
+        done
+      fi
+    } > "$tmp"
+    rm -f "$sort_in"
+  else
+    {
+      echo "| Status | ID | タスク | ファイル |"
+      echo "|---|---|---|---|"
+    } > "$tmp"
+  fi
+
+  replace_between "$epic_file" "TASKS:BEGIN" "TASKS:END" "$tmp"
+  fm_set_updated "$epic_file"
+  rm -f "$tmp"
+}
+
+main() {
+  if [ "$#" -ge 1 ]; then
+    local arg="$1" epic_file
+    if [ -d "$arg" ]; then
+      epic_file="$arg/_epic.md"
+    else
+      epic_file="$arg"
+    fi
+    [ -f "$epic_file" ] || { echo "regen-epic-md: not found: $epic_file" >&2; exit 1; }
+    regen_one "$epic_file"
+  else
+    find_epics | while IFS= read -r epic_file; do
+      regen_one "$epic_file"
+    done
+  fi
+}
+
+main "$@"

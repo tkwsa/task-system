@@ -1,0 +1,27 @@
+#!/bin/bash
+# 金曜13時の週次ふりかえり。claude -p で weekly-review skill をヘッドレス実行する。launchd から実行される
+set -u
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+require_tasks_root
+
+export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+cd "$TASKS_ROOT" || exit 1
+
+echo "=== $(date '+%F %T') weekly-review-friday start ==="
+
+claude -p "/weekly-review" \
+  --allowedTools "Read,Glob,Grep,Skill,ToolSearch,Write,Edit,Bash(date:*),Bash(ls:*),Bash(git:*),Bash(gh:*),Bash(jq:*),mcp__claude_ai_Slack__slack_search_public_and_private,mcp__claude_ai_Slack__slack_send_message" \
+  --max-turns 50
+
+status=$?
+
+# 週次ファイル名の決め方は weekly-review skill の手順1（ISO 週）と揃えること
+monday=$(date -v-mon +%Y-%m-%d)
+week=$(date -j -f %Y-%m-%d "$monday" +%G-W%V)
+check_slack_posted "$TASKS_ROOT/weekly/$week.md" || status=1
+
+echo "=== $(date '+%F %T') weekly-review-friday exit=$status ==="
+exit "$status"

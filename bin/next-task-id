@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# next-task-id [--check-dup]
+#   次に採番するタスク id を stdout に 1 行で出す（ファイルは作らない）。add-task skill から呼ぶ。
+#   - .claude/ の env に TASK_ID_PREFIX がある: 「接頭辞-自分の接頭辞内の最大番号+1」（例: alice-0004）
+#   - 無い: 従来どおり「接頭辞なし4桁の最大番号+1」（例: 0042）
+#   --check-dup: 採番はせず、同じ id を持つタスクファイルが複数あれば id を 1 行ずつ出して exit 1。無ければ exit 0
+#   隠しディレクトリ（.worktrees 等）は辿らない。古いコピーの番号を拾わないため。
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+require_tasks_root
+
+trap 'echo "ERROR: next-task-id が途中で失敗した（line $LINENO）" >&2' ERR
+
+# タスクファイル名の一覧。読めないディレクトリがあると find は非 0 で終わるが、
+# 読めた分で判定すれば足りるので失敗扱いにしない（pipefail で無言終了させないため）
+task_filenames() {
+  { find "$TASKS_ROOT" -mindepth 1 -name '.*' -prune -o -path '*/tasks/*.md' -type f -print 2>/dev/null || true; } \
+    | sed 's|.*/||'
+}
+
+if [ "${1:-}" = "--check-dup" ]; then
+  dups="$(
+    task_filenames \
+      | while IFS= read -r b; do task_id_from_filename "$b"; done \
+      | { grep -v '^$' || true; } \
+      | sort | uniq -d
+  )"
+  if [ -n "$dups" ]; then
+    printf '%s\n' "$dups"
+    exit 1
+  fi
+  exit 0
+fi
+
+prefix="$(task_id_prefix)"
+if [ -n "$prefix" ]; then
+  head_ere="^${prefix}-[0-9]{4}-"
+  lead="${prefix}-"
+else
+  head_ere='^[0-9]{4}-'
+  lead=""
+fi
+
+# 該当なしでも pipefail で落ちないよう、grep の不一致は || true で吸収する
+max="$(
+  task_filenames \
+    | { grep -oE "$head_ere" || true; } \
+    | sed -E 's/.*([0-9]{4})-$/\1/' \
+    | sort -n \
+    | tail -1
+)"
+
+next=$((10#${max:-0} + 1))
+if [ "$next" -gt 9999 ]; then
+  echo "ERROR: ${lead}9999 を超えた。採番の桁数を見直すこと" >&2
+  exit 1
+fi
+printf '%s%04d\n' "$lead" "$next"

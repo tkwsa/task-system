@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# on-task-edit
+#   Claude Code の PostToolUse(Edit|Write) hook から呼ばれる dispatcher。
+#   stdin で受け取る JSON から編集ファイルのパスを抽出し、
+#   それが TASKS_ROOT 配下のタスク関連ファイルのときだけ
+#   ダッシュボード (TASKS.md / _epic.md) を再生成する。
+#
+#   重要: 無関係な編集 (プロダクトリポ等) では即 exit 0 する。
+#   失敗してもセッションを止めないよう、常に exit 0 で終わる。
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+tasks_root_ok || exit 0
+LOG="$TASKS_ROOT/.on-task-edit.log"
+
+# stdin JSON を読む
+payload="$(cat 2>/dev/null || true)"
+
+# file_path 抽出。jq があれば jq、無ければ grep フォールバック。
+file_path=""
+if command -v jq >/dev/null 2>&1; then
+  file_path="$(printf '%s' "$payload" | jq -r '.tool_input.file_path // .tool_input.path // empty' 2>/dev/null)"
+fi
+if [ -z "$file_path" ]; then
+  file_path="$(printf '%s' "$payload" | grep -o '"file_path"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"file_path"[[:space:]]*:[[:space:]]*"//; s/"$//')"
+fi
+
+# TASKS_ROOT 配下でなければ何もしない
+case "$file_path" in
+  "$TASKS_ROOT"/*) ;;
+  *) exit 0 ;;
+esac
+
+# TASKS.md 自体や bin/ の編集はトリガー対象外 (無限ループ防止)
+case "$file_path" in
+  "$TASKS_ROOT"/TASKS.md) exit 0 ;;
+  "$TASKS_ROOT"/bin/*)    exit 0 ;;
+  "$TASKS_ROOT"/templates/*|"$TASKS_ROOT"/inbox/*) exit 0 ;;  # find_epics と同じ除外。共有テンプレを regen で書き換えない
+  "$TASKS_ROOT"/.*)      exit 0 ;;  # .worktrees 等。プロダクトリポの編集で regen を走らせない
+esac
+
+base="$(basename "$file_path")"
+
+run() {
+  # 失敗してもログに残すだけ
+  "$@" >>"$LOG" 2>&1 || echo "$(date +%F\ %T) FAILED: $*" >>"$LOG"
+}
+
+# 判定は TASKS_ROOT からの相対パスで行う。case の * は / もまたぐため、
+# TASKS_ROOT 自体に /tasks/ が含まれる（~/tasks 等）と全 .md が tasks 分岐に入ってしまう
+rel="${file_path#"$TASKS_ROOT"/}"
+
+case "$rel" in
+  */tasks/*.md)
+    # tasks/ 配下 → 親の親が epic ディレクトリ
+    epic_dir="$(cd "$(dirname "$file_path")/.." && pwd)"
+    run "$SCRIPT_DIR/regen-epic-md" "$epic_dir"
+    run "$SCRIPT_DIR/regen-tasks-md"
+    ;;
+  *)
+    if [ "$base" = "_epic.md" ]; then
+      run "$SCRIPT_DIR/regen-epic-md" "$file_path"
+      run "$SCRIPT_DIR/regen-tasks-md"
+    elif [ "$base" = "_README.md" ]; then
+      run "$SCRIPT_DIR/regen-tasks-md"
+    fi
+    ;;
+esac
+
+exit 0

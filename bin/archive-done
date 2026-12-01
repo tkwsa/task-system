@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# archive-done
+#   status: done から 14日 以上経過したタスクを status: archived に書き換える。
+#   ファイルは移動しない（グローバル連番の検索性・_epic.md 自動テーブル・
+#   過去参照リンクを壊さないため）。
+#
+# Usage:
+#   archive-done            dry-run（対象一覧を表示するだけ。書き換えなし）
+#   archive-done --apply    実際に書き換えて、触った _epic.md と TASKS.md を再生成する
+#
+# 判定基準: status: done かつ frontmatter updated から14日以上経過
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+require_tasks_root
+
+THRESHOLD_DAYS=14
+APPLY=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --apply) APPLY=1 ;;
+    --help|-h)
+      cat <<'EOF'
+archive-done — done から14日経過したタスクを archived にする
+
+USAGE:
+  archive-done            dry-run（対象一覧を表示するだけ）
+  archive-done --apply    実際に status: archived へ書き換え、触った _epic.md と TASKS.md を再生成
+EOF
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+# to_epoch DATE(YYYY-MM-DD) -> unix seconds at local midnight (BSD date)
+#   時刻成分を明示的に 00:00:00 に固定する。指定しないと BSD date は
+#   実行時点の時刻をそのまま流用するため、閾値ちょうど付近で数秒のズレにより
+#   誤判定する（例: 実行タイミングによって14日経過が14日未満と判定される）。
+to_epoch() {
+  date -j -f '%Y-%m-%d' -v0H -v0M -v0S "$1" '+%s' 2>/dev/null
+}
+
+now_epoch="$(to_epoch "$(today)")"
+threshold_seconds=$((THRESHOLD_DAYS * 86400))
+
+# archive_one FILE
+#   status: done -> status: archived、updated を今日に書き換える (mktemp 経由)
+archive_one() {
+  local file="$1" d tmp
+  d="$(today)"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/archive.XXXXXX")"
+  if awk -v d="$d" '
+    NR==1 && $0=="---" { infm=1; print; next }
+    infm && $0=="---" { infm=0; print; next }
+    infm && $0 ~ /^status:/ { print "status: archived"; next }
+    infm && $0 ~ /^updated:/ { print "updated: \"" d "\""; next }
+    { print }
+  ' "$file" > "$tmp" && [ -s "$tmp" ]; then
+    chmod 644 "$tmp"
+    mv "$tmp" "$file"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+candidates="$(mktemp)"
+touched="$(mktemp)"
+trap 'rm -f "$candidates" "$touched"' EXIT
+
+while IFS= read -r epic_file; do
+  epic_dir="$(dirname "$epic_file")"
+  tasks_dir="$epic_dir/tasks"
+  [ -d "$tasks_dir" ] || continue
+  for f in "$tasks_dir"/*.md; do
+    [ -e "$f" ] || continue
+    st="$(fm_get "$f" status)"
+    [ "$st" = "done" ] || continue
+    updated="$(fm_get "$f" updated)"
+    [ -n "$updated" ] || continue
+    # set -e 下で代入ごと失敗して全体が止まらないよう、失敗はその 1 件だけ飛ばす
+    upd_epoch="$(to_epoch "$updated")" || { echo "warn: updated を日付として読めない: $f ($updated)" >&2; continue; }
+    [ -n "$upd_epoch" ] || continue
+    age=$((now_epoch - upd_epoch))
+    if [ "$age" -ge "$threshold_seconds" ]; then
+      id="$(fm_get "$f" id)"
+      title="$(fm_get "$f" title)"
+      printf '%s\t%s\t%s\t%s\n' "$f" "$id" "$updated" "$title" >> "$candidates"
+    fi
+  done
+done < <(find_epics)
+
+if [ ! -s "$candidates" ]; then
+  echo "archive-done: 対象なし（done かつ ${THRESHOLD_DAYS} 日経過のタスクなし）"
+  rm -f "$candidates"
+  exit 0
+fi
+
+if [ "$APPLY" -eq 0 ]; then
+  echo "archive-done: dry-run（${THRESHOLD_DAYS}日経過の done タスク）。適用するには --apply"
+  while IFS="$(printf '\t')" read -r f id updated title; do
+    echo "  #${id} (updated: ${updated}) ${title}"
+  done < "$candidates"
+  rm -f "$candidates"
+  exit 0
+fi
+
+while IFS="$(printf '\t')" read -r f id updated title; do
+  archive_one "$f" || { echo "warn: archived に書き換えられなかった: $f" >&2; continue; }
+  echo "archived: #${id} ${title}"
+  dirname "$(dirname "$f")" >> "$touched"
+done < "$candidates"
+
+# launchd 経由では PostToolUse hook が走らないので、書き換えた epic のタスク表もここで作り直す。
+# 全 epic を対象にすると無関係な epic の updated まで今日になるので、触った epic だけにする。
+# 1 件失敗しても TASKS.md の再生成までは進める。
+sort -u "$touched" | while IFS= read -r epic_dir; do
+  "$SCRIPT_DIR/regen-epic-md" "$epic_dir" || echo "warn: regen-epic-md 失敗: $epic_dir" >&2
+done
+"$SCRIPT_DIR/regen-tasks-md" || echo "warn: regen-tasks-md 失敗" >&2

@@ -82,11 +82,13 @@ pr_number_from_url() {
   echo "$1" | grep -oE '[0-9]+$'
 }
 
-# mergedAt (ISO8601 Z) -> YYYY-MM-DD
+# mergedAt (ISO8601 Z) -> YYYY-MM-DD (UTC の日付部)
+# date コマンドは BSD/GNU でオプションが違うため使わず、文字列から切り出す
 iso_to_date() {
   local iso="$1"
-  # mac BSD date
-  date -j -f '%Y-%m-%dT%H:%M:%SZ' "$iso" '+%Y-%m-%d' 2>/dev/null
+  if [[ "$iso" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  fi
 }
 
 # task frontmatter を新ファイルに書き出す (in-place ではなく $2 に出力)

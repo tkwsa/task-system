@@ -142,6 +142,13 @@ replace_between() {
 #   ローカル日付を YYYY-MM-DD で返す。
 today() { date +%F; }
 
+# date_to_epoch DATE(YYYY-MM-DD)
+#   その日のローカル 00:00:00 の unix 秒。macOS (BSD date) を先に試し、失敗したら Linux (GNU date) で計算する。
+#   BSD date は時刻を省くと実行時点の時刻を流用し、閾値ちょうど付近で数秒ずれて誤判定するため、0 時に固定する。
+date_to_epoch() {
+  date -j -f '%Y-%m-%d' -v0H -v0M -v0S "$1" '+%s' 2>/dev/null || date -d "$1" '+%s' 2>/dev/null
+}
+
 # fm_set_updated FILE
 #   frontmatter の "updated:" 行を今日の日付に書き換える。無ければ何もしない。
 fm_set_updated() {

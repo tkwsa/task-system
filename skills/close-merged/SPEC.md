@@ -203,7 +203,7 @@ Epic「Loop Agent 導入戦略」の構築順:
 
 ### 派生決定
 - **PR URL 抽出の正規表現**: `https://github\.com/[^/[:space:]]+/[^/[:space:]]+/pull/[0-9]+` を作業ログ行から `grep -oE` で1件目を採用。複数あれば最後の出現(=最新)を優先
-- **`mergedAt` の日付化**: `gh pr view --json mergedAt -q .mergedAt` → ISO8601 を `date -j -f '%Y-%m-%dT%H:%M:%SZ' ... '+%Y-%m-%d'` で日付部のみ抽出 (mac の `date` を想定)
+- **`mergedAt` の日付化**: `gh pr view --json mergedAt -q .mergedAt` → ISO8601 (`YYYY-MM-DDTHH:MM:SSZ`) の形式を確かめて、日付部 (UTC) のみを文字列から切り出す。`date` は BSD/GNU でオプションが違うため使わない
 - **CLOSED (unmerged) 通知の出し方**: stdout に `[skip] #<id> PR is CLOSED but not merged: <url>` を1行。stderr ではなく stdout で出して `/close-merged --all` の出力で一覧化できるようにする
 
 ### Open Questions 全件 resolved につき、次ステップは ②skill化

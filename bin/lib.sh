@@ -145,7 +145,9 @@ today() { date +%F; }
 # date_to_epoch DATE(YYYY-MM-DD)
 #   その日のローカル 00:00:00 の unix 秒。macOS (BSD date) を先に試し、失敗したら Linux (GNU date) で計算する。
 #   BSD date は時刻を省くと実行時点の時刻を流用し、閾値ちょうど付近で数秒ずれて誤判定するため、0 時に固定する。
+#   GNU date は "today" や時刻付きも受け付けてしまうので、先に形式を確かめて両 OS とも YYYY-MM-DD 以外は失敗させる。
 date_to_epoch() {
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
   date -j -f '%Y-%m-%d' -v0H -v0M -v0S "$1" '+%s' 2>/dev/null || date -d "$1" '+%s' 2>/dev/null
 }
 

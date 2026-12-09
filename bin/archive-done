@@ -39,15 +39,7 @@ EOF
   esac
 done
 
-# to_epoch DATE(YYYY-MM-DD) -> unix seconds at local midnight (BSD date)
-#   時刻成分を明示的に 00:00:00 に固定する。指定しないと BSD date は
-#   実行時点の時刻をそのまま流用するため、閾値ちょうど付近で数秒のズレにより
-#   誤判定する（例: 実行タイミングによって14日経過が14日未満と判定される）。
-to_epoch() {
-  date -j -f '%Y-%m-%d' -v0H -v0M -v0S "$1" '+%s' 2>/dev/null
-}
-
-now_epoch="$(to_epoch "$(today)")"
+now_epoch="$(date_to_epoch "$(today)")"
 threshold_seconds=$((THRESHOLD_DAYS * 86400))
 
 # archive_one FILE
@@ -86,7 +78,7 @@ while IFS= read -r epic_file; do
     updated="$(fm_get "$f" updated)"
     [ -n "$updated" ] || continue
     # set -e 下で代入ごと失敗して全体が止まらないよう、失敗はその 1 件だけ飛ばす
-    upd_epoch="$(to_epoch "$updated")" || { echo "warn: updated を日付として読めない: $f ($updated)" >&2; continue; }
+    upd_epoch="$(date_to_epoch "$updated")" || { echo "warn: updated を日付として読めない: $f ($updated)" >&2; continue; }
     [ -n "$upd_epoch" ] || continue
     age=$((now_epoch - upd_epoch))
     if [ "$age" -ge "$threshold_seconds" ]; then

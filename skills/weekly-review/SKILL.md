@@ -16,14 +16,14 @@ description: 直近1週間（月曜〜実行日）にやったことをまとめ
 
 ## 実行手順
 
-1. 日付範囲と ISO 週番号を Bash で算出する（会話文脈の日付を推測で使わない）。MONDAY だけは `date -v` が通るなら macOS（BSD date）、通らなければ Linux（GNU date）の書き方を使う
+1. 日付範囲と ISO 週番号を Bash で算出する（会話文脈の日付を推測で使わない）。このブロックをそのまま使う（macOS の BSD date でも Linux の GNU date でも動く）
 
    ```bash
    TODAY=$(date +%Y-%m-%d)
    WEEK=$(date +%G-W%V)   # 例: 2026-W32。今週の月曜と同じ ISO 週
-   # 今週の月曜。今日が月曜ならそのまま今日になる
-   MONDAY=$(date -v-mon +%Y-%m-%d)                            # macOS (BSD date)
-   MONDAY=$(date -d "-$(($(date +%u) - 1)) days" +%Y-%m-%d)   # Linux (GNU date)
+   # 今週の月曜。今日が月曜ならそのまま今日になる。BSD date を試し、失敗したら GNU date で求める
+   DOW=$(date +%u)
+   MONDAY=$(date -v-mon +%Y-%m-%d 2>/dev/null || date -d "-$((DOW - 1)) days" +%Y-%m-%d)
    ```
 
    保存先 `weekly/{WEEK}.md` が既にあれば Read して提示し、上書きせず終了する（追記したい場合のみ Edit）
@@ -100,5 +100,5 @@ description: 直近1週間（月曜〜実行日）にやったことをまとめ
 
 - 書くのは `weekly/{WEEK}.md` と times チャンネル（`SLACK_TIMES_CHANNEL_ID`）への週次投稿のみ。タスク .md の編集はしない。既存の週次ファイルは上書きしない
 - `weekly/` は `daily/` と同じくタスク管理体系の外。`TASKS.md` の再生成対象外
-- 日付計算は手順1の `date` コマンドで行う。MONDAY は BSD date と GNU date でオプションが違うので、環境に合う方だけを使う
+- 日付計算は手順1のブロックで行う。BSD/GNU のどちらか一方の書き方に書き換えない
 - ふりかえりから新タスクが出てきたら add-task skill を案内する
